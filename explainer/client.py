@@ -1,106 +1,133 @@
-"""Asynchronous Gemini API client with timeouts, rate-limit retries, and error isolation."""
+"""Asynchronous Google Gemini client for explaining presentation slides."""
 
 import asyncio
 import logging
 from typing import Any
 
-import google.generativeai as genai
-from google.api_core.exceptions import ResourceExhausted, ServiceUnavailable
+from google import genai
+from google.genai import errors
 
 from .parser import SlideContent
 
 logger = logging.getLogger(__name__)
 
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
 
 def build_prompt(slide: SlideContent) -> str:
-    """Construct a structured educational prompt for a single presentation slide."""
-    sections: list[str] = []
-    if slide.title:
-        sections.append(f"Slide Title: {slide.title}")
-    if slide.content:
-        sections.append(f"Content:\n{slide.content}")
-
-    slide_text = "\n\n".join(sections)
+    """Build a prompt for explaining a single presentation slide."""
+    title_part = f"Title: {slide.title}\n" if slide.title else ""
+    content_part = f"Content:\n{slide.content}" if slide.content else ""
     return (
-        "You are an experienced software engineering tutor. "
-        "Please explain the following slide clearly and concisely as if teaching "
-        "a beginner software developer. Break down key concepts and include a short "
-        "practical example when helpful.\n\n"
-        f'"{slide_text}"'
-    )
-
-
-def _error_record(slide: SlideContent, message: str) -> dict[str, Any]:
-    """Build a consistent error payload for a slide without aborting the batch."""
-    return {
-        "slide_number": slide.slide_number,
-        "title": slide.title,
-        "explanation": None,
-        "status": "error",
-        "error": message,
-    }
+        "You are an expert educator and presentation assistant. "
+        "Explain the following presentation slide clearly and concisely so a learner "
+        "can quickly grasp its key concepts and takeaways.\n\n"
+        f"Slide {slide.slide_number}\n"
+        f"{title_part}"
+        f"{content_part}"
+    ).strip()
 
 
 async def explain_slide(
-    model: genai.GenerativeModel,
+    client: genai.Client,
     slide: SlideContent,
     semaphore: asyncio.Semaphore,
+    model_name: str = "gemini-3.5-flash-lite",
     timeout: float = 30.0,
     max_retries: int = 3,
+    base_delay: float = 1.0,
 ) -> dict[str, Any]:
-    """Explain one slide asynchronously with timeout, backoff retry, and error logging."""
+    """Explain a single slide asynchronously with semaphore throttling and retries."""
     prompt = build_prompt(slide)
+    total_attempts = max_retries + 1
 
     async with semaphore:
-        for attempt in range(1, max_retries + 1):
+        for attempt in range(max_retries + 1):
             try:
                 response = await asyncio.wait_for(
-                    model.generate_content_async(prompt),
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                    ),
                     timeout=timeout,
                 )
-                explanation = (getattr(response, "text", "") or "").strip()
-                logger.info("Slide %d explained successfully.", slide.slide_number)
+                explanation = (response.text or "").strip()
+                if not explanation:
+                    raise ValueError("Gemini returned an empty response.")
+
                 return {
                     "slide_number": slide.slide_number,
                     "title": slide.title,
-                    "explanation": explanation,
                     "status": "success",
+                    "explanation": explanation,
                 }
 
-            except (ResourceExhausted, ServiceUnavailable) as exc:
-                backoff = 2 ** attempt
-                logger.warning(
-                    "Slide %d throttled/unavailable (attempt %d/%d): %s. Retrying in %ds...",
-                    slide.slide_number,
-                    attempt,
-                    max_retries,
-                    exc,
-                    backoff,
-                )
-                if attempt == max_retries:
+            except errors.APIError as exc:
+                is_retryable = exc.code in RETRYABLE_STATUS_CODES
+                if not is_retryable or attempt >= max_retries:
                     logger.error(
-                        "Slide %d failed after %d retries.",
+                        "Slide %d: failed after %d/%d attempt(s) (HTTP %s): %s",
                         slide.slide_number,
-                        max_retries,
+                        attempt + 1,
+                        total_attempts,
+                        exc.code,
+                        exc,
                     )
-                    return _error_record(slide, f"Rate limit / service error: {exc}")
-                await asyncio.sleep(backoff)
+                    return {
+                        "slide_number": slide.slide_number,
+                        "title": slide.title,
+                        "status": "error",
+                        "error": str(exc),
+                    }
 
-            except asyncio.TimeoutError:
-                logger.error(
-                    "Slide %d timed out after %.1f seconds.",
+                delay = base_delay * (2**attempt)
+                logger.warning(
+                    "Slide %d: attempt %d/%d failed (HTTP %s). Retrying in %.1fs (retry %d/%d)...",
                     slide.slide_number,
-                    timeout,
+                    attempt + 1,
+                    total_attempts,
+                    exc.code,
+                    delay,
+                    attempt + 1,
+                    max_retries,
                 )
-                return _error_record(slide, f"Request timed out after {timeout}s")
+                await asyncio.sleep(delay)
 
-            except Exception as exc:
-                logger.exception(
-                    "Slide %d failed with unexpected error.", slide.slide_number
+            except (asyncio.TimeoutError, OSError, ValueError) as exc:
+                if attempt >= max_retries:
+                    logger.error(
+                        "Slide %d: failed after %d/%d attempt(s): %s",
+                        slide.slide_number,
+                        attempt + 1,
+                        total_attempts,
+                        exc,
+                    )
+                    return {
+                        "slide_number": slide.slide_number,
+                        "title": slide.title,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+
+                delay = base_delay * (2**attempt)
+                logger.warning(
+                    "Slide %d: attempt %d/%d failed (%s). Retrying in %.1fs (retry %d/%d)...",
+                    slide.slide_number,
+                    attempt + 1,
+                    total_attempts,
+                    exc,
+                    delay,
+                    attempt + 1,
+                    max_retries,
                 )
-                return _error_record(slide, str(exc))
+                await asyncio.sleep(delay)
 
-    return _error_record(slide, "Unknown error")
+    return {
+        "slide_number": slide.slide_number,
+        "title": slide.title,
+        "status": "error",
+        "error": "Exhausted retry attempts.",
+    }
 
 
 async def explain_all_slides(
@@ -109,22 +136,24 @@ async def explain_all_slides(
     model_name: str = "gemini-3.5-flash-lite",
     timeout: float = 30.0,
     max_concurrency: int = 3,
+    max_retries: int = 3,
 ) -> list[dict[str, Any]]:
-    """Concurrently explain all slides while preserving original slide order."""
+    """Explain all extracted slides concurrently while preserving slide order."""
     if not slides:
         return []
 
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel(model_name)
+    client = genai.Client(api_key=api_key)
     semaphore = asyncio.Semaphore(max_concurrency)
 
     tasks = [
         explain_slide(
-            model=model,
+            client=client,
             slide=slide,
             semaphore=semaphore,
+            model_name=model_name,
             timeout=timeout,
+            max_retries=max_retries,
         )
         for slide in slides
     ]
-    return list(await asyncio.gather(*tasks))
+    return await asyncio.gather(*tasks)

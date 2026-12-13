@@ -69,6 +69,7 @@ async def explain_presentation(
             model_name=model_name,
             timeout=timeout,
             max_concurrency=max_concurrency,
+            max_retries=max_retries,
         )
 
     output_path: Path | None = None
