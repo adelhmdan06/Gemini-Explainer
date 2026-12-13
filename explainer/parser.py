@@ -1,31 +1,51 @@
-"""PowerPoint (.pptx) parsing and text sanitization utilities."""
-
 from dataclasses import dataclass
 from pathlib import Path
 import re
+
 from pptx import Presentation
 
 
-@dataclass(frozen=True)
+@dataclass
 class SlideContent:
-    """Extracted and sanitized text content of a single presentation slide."""
-
     slide_number: int
     title: str
     content: str
 
 
 def sanitize_text(text: str) -> str:
-    """Normalize whitespace and strip PowerPoint-specific control characters."""
-    if not text:
-        return ""
+    """Normalize whitespace and strip control characters from extracted text."""
+    text = text.replace("\xa0", " ")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\x0b", "\n").replace("\x0c", "\n")
+    text = re.sub(r"[\x00-\x08\x0e-\x1f\x7f]", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
-    cleaned = text.replace("\x0b", "\n").replace("\xa0", " ")
-    cleaned = re.sub(r"[\x00-\x08\x0c-\x1f\x7f]", "", cleaned)
-    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in cleaned.splitlines()]
-    cleaned = "\n".join(lines)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+
+def _extract_shape_parts(shape, title_shape) -> list[str]:
+    """Recursively extract sanitized text from text frames, tables, and groups."""
+    if shape == title_shape:
+        return []
+
+    parts: list[str] = []
+
+    if shape.has_text_frame:
+        cleaned = sanitize_text(shape.text_frame.text)
+        if cleaned:
+            parts.append(cleaned)
+    elif shape.has_table:
+        for row in shape.table.rows:
+            cells = [sanitize_text(cell.text) for cell in row.cells]
+            row_text = " | ".join(cell for cell in cells if cell)
+            if row_text:
+                parts.append(row_text)
+    elif hasattr(shape, "shapes"):
+        for sub_shape in shape.shapes:
+            parts.extend(_extract_shape_parts(sub_shape, title_shape))
+
+    return parts
 
 
 def extract_slides(pptx_path: Path) -> list[SlideContent]:
@@ -43,20 +63,12 @@ def extract_slides(pptx_path: Path) -> list[SlideContent]:
 
         body_parts: list[str] = []
         for shape in slide.shapes:
-            if shape == title_shape:
-                continue
+            body_parts.extend(_extract_shape_parts(shape, title_shape))
 
-            if shape.has_text_frame:
-                cleaned = sanitize_text(shape.text_frame.text)
-                if cleaned:
-                    body_parts.append(cleaned)
-
-            if shape.has_table:
-                for row in shape.table.rows:
-                    row_cells = [sanitize_text(cell.text) for cell in row.cells]
-                    row_text = " | ".join(cell for cell in row_cells if cell)
-                    if row_text:
-                        body_parts.append(row_text)
+        if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
+            notes_text = sanitize_text(slide.notes_slide.notes_text_frame.text)
+            if notes_text:
+                body_parts.append(notes_text)
 
         body_text = "\n".join(body_parts).strip()
 
