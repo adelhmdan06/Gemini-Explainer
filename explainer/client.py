@@ -7,7 +7,7 @@ from typing import Any
 import google.generativeai as genai
 from google.api_core.exceptions import ResourceExhausted, ServiceUnavailable
 
-from explainer.parser import SlideContent
+from .parser import SlideContent
 
 logger = logging.getLogger(__name__)
 
