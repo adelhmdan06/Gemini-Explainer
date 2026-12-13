@@ -30,8 +30,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default="gemini-2.5-flash",
-        help="Gemini model name (default: gemini-2.5-flash).",
+        default="gemini-3.5-flash-lite",
+        help="Gemini model name (default: gemini-3.5-flash-lite).",
     )
     parser.add_argument(
         "--timeout",

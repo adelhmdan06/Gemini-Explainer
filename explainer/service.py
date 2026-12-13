@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 async def explain_presentation(
     pptx_path: Path,
     api_key: str | None = None,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     timeout: float = 30.0,
     max_concurrency: int = 3,
     save_json: bool = True,

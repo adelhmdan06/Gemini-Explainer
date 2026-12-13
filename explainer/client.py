@@ -106,7 +106,7 @@ async def explain_slide(
 async def explain_all_slides(
     slides: list[SlideContent],
     api_key: str,
-    model_name: str = "gemini-2.5-flash",
+    model_name: str = "gemini-3.5-flash-lite",
     timeout: float = 30.0,
     max_concurrency: int = 3,
 ) -> list[dict[str, Any]]:
