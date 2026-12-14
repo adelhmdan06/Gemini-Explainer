@@ -21,3 +21,9 @@ env/
 Thumbs.db
 .vscode/
 .idea/
+
+# Stage 2 runtime directories & editable package metadata
+uploads/
+outputs/
+logs/
+*.egg-info/
