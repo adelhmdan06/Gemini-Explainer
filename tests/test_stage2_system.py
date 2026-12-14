@@ -24,7 +24,7 @@ from web_api.app import (
     create_app,
 )
 
-DEMO_PPTX = Path("tests/demo.pptx")
+DEMO_PPTX = Path(__file__).resolve().parent / "demo.pptx"
 
 
 def _get_free_port() -> int:
@@ -239,8 +239,9 @@ def test_separate_daily_rotating_logs_and_shared_default_dirs(
     assert uid in web_log.read_text(encoding="utf-8")
     assert uid in explainer_log.read_text(encoding="utf-8")
 
-    rotating_handlers = [
-        h for h in logging.getLogger().handlers
-        if isinstance(h, TimedRotatingFileHandler)
-    ]
-    assert any(h.backupCount == 5 for h in rotating_handlers)
+    for logger_name in ("web_api", "werkzeug", "explainer"):
+        rotating_handlers = [
+            h for h in logging.getLogger(logger_name).handlers
+            if isinstance(h, TimedRotatingFileHandler)
+        ]
+        assert any(h.backupCount == 5 for h in rotating_handlers)

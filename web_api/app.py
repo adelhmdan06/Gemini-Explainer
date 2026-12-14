@@ -31,23 +31,32 @@ def configure_web_logging(logs_dir: Path) -> None:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     )
 
-    for target_logger in (logging.getLogger(), logging.getLogger("werkzeug")):
+    shared_handler: TimedRotatingFileHandler | None = None
+    for logger_name in ("web_api", "werkzeug"):
+        target_logger = logging.getLogger(logger_name)
         target_logger.setLevel(logging.INFO)
-        has_handler = any(
-            isinstance(handler, TimedRotatingFileHandler)
-            and Path(handler.baseFilename).resolve() == log_file
-            for handler in target_logger.handlers
+        target_logger.propagate = False
+        existing = next(
+            (
+                h for h in target_logger.handlers
+                if isinstance(h, TimedRotatingFileHandler)
+                and Path(h.baseFilename).resolve() == log_file
+            ),
+            None,
         )
-        if not has_handler:
-            handler = TimedRotatingFileHandler(
+        if existing is not None:
+            shared_handler = existing
+            continue
+        if shared_handler is None:
+            shared_handler = TimedRotatingFileHandler(
                 filename=str(log_file),
                 when="midnight",
                 interval=1,
                 backupCount=5,
                 encoding="utf-8",
             )
-            handler.setFormatter(formatter)
-            target_logger.addHandler(handler)
+            shared_handler.setFormatter(formatter)
+        target_logger.addHandler(shared_handler)
 
 
 def _parse_upload_filename(filename: str) -> tuple[str, str, str] | None:

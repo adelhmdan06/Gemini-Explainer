@@ -31,8 +31,9 @@ def configure_explainer_logging(logs_dir: Path) -> None:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     )
 
-    root_logger = logging.getLogger()
+    root_logger = logging.getLogger("explainer")
     root_logger.setLevel(logging.INFO)
+    root_logger.propagate = False
 
     has_file_handler = any(
         isinstance(handler, TimedRotatingFileHandler)
