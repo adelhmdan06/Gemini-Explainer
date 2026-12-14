@@ -1,67 +1,77 @@
-# Gemini-Explainer (Stage 1)
+# Gemini-Explainer (Stage 2)
 
-A modular Python CLI tool that extracts text from PowerPoint (`.pptx`) presentations, explains each non-empty slide concurrently using the official Google GenAI SDK (`google-genai`) and `asyncio`, and exports structured explanations to a `.json` file alongside the input file.
+A distributed Python system that accepts PowerPoint (`.pptx`) presentations over an HTTP Web API, explains slides asynchronously with Google's Gemini API (`google-genai`), and provides a standalone installable Python client package.
 
-## Project Structure
+## Architecture
 
-- `main.py` — CLI entry point built with `argparse`
-- `explainer/__init__.py` — Public package exports
-- `explainer/parser.py` — `.pptx` text and table extraction, whitespace/control-character sanitization, and blank-slide skipping
-- `explainer/client.py` — Async `google-genai` client with semaphore concurrency limiting, per-request timeouts, exponential-backoff retries (`429`, `5xx`, timeouts), and per-slide error isolation
-- `explainer/service.py` — Input validation, orchestration layer, and UTF-8 JSON export
-- `tests/` — Sample presentation (`demo.pptx`) and `pytest` unit and system tests
+The system is split into three independent components with zero cross-component imports:
+
+- **`web_api/`** — Flask HTTP server (`POST /upload`, `GET /status/<uid>`) that stores uploaded files and serves processing status.
+- **`explainer/`** — Continuous background worker that polls `uploads/`, explains new presentations using the Stage 1 async Gemini pipeline, and writes JSON outputs to `outputs/`.
+- **`client/`** — Standalone installable Python package (`gemini-explainer-client`) providing `ExplainerClient` and the `Status` dataclass.
+
+Both `web_api` and `explainer` resolve `uploads/`, `outputs/`, and `logs/` relative to the repository root, so they share the exact same directories regardless of your working directory.
+
+### Shared File Contract
+
+- **Uploaded files (`uploads/`):** `{uid}__{YYYYMMDDTHHMMSSffffffZ}__{original_filename}`
+- **Output files (`outputs/`):** `{uid}__{YYYYMMDDTHHMMSSffffffZ}__{original_stem}.json`
+- **Daily rotating logs (`logs/`):** `logs/web_api/web_api.log` and `logs/explainer/explainer.log` (rotated daily at midnight, 5-day retention).
 
 ## Setup
 
-1. **Install dependencies:**
+1. **Install dependencies (including the editable client package):**
    ```bash
    pip install -r requirements.txt
    ```
 
-2. **Get and configure your Gemini API key:**
-   Create an API key in [Google AI Studio](https://aistudio.google.com/apikey) and set it as the `GEMINI_API_KEY` environment variable:
+2. **Configure your Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey):
+   ```bash
+   export GEMINI_API_KEY="your-api-key"
+   ```
 
-   - **Linux / macOS / Git Bash:**
-     ```bash
-     export GEMINI_API_KEY="your-api-key"
-     ```
-   - **Windows (PowerShell):**
-     ```powershell
-     $env:GEMINI_API_KEY="your-api-key"
-     ```
-   - **Windows (Persistent across terminals):**
-     ```cmd
-     setx GEMINI_API_KEY "your-api-key"
-     ```
+## Running the System (Stage 2)
 
-## Usage
+Start the **Web API** and **Explainer Worker** in two separate terminals:
 
-Run the CLI on any `.pptx` presentation:
+- **Terminal 1 — Web API:**
+  ```bash
+  python -m web_api
+  ```
+- **Terminal 2 — Explainer Worker:**
+  ```bash
+  python -m explainer --interval 10 --model gemini-3.5-flash-lite --timeout 30 --concurrency 3
+  ```
+
+### HTTP Endpoints
+
+| Method & Path | Description | Responses |
+| :--- | :--- | :--- |
+| `POST /upload` | Upload a `.pptx` file (`multipart/form-data`, key `file`) | `200` `{"uid": "..."}` / `400` invalid file |
+| `GET /status/<uid>` | Check upload status (`pending`, `done`, `not found`) | `200` status JSON / `404` when `not found` |
+
+### Using the Python Client
+
+Install in editable mode directly from `client/` if needed (`pip install --editable ./client`), then import from any directory:
+
+```python
+from gemini_explainer_client import ExplainerClient
+
+client = ExplainerClient("[http://127.0.0.1:5000](http://127.0.0.1:5000)")
+uid = client.upload("tests/demo.pptx")
+status = client.wait_for_completion(uid)
+
+if status.is_done():
+    print(status.filename, status.timestamp)
+    print(status.explanation)
+```
+
+## Stage 1 CLI Usage
+
+The original standalone CLI remains fully functional:
 
 ```bash
 python main.py tests/demo.pptx --model gemini-3.5-flash-lite --timeout 30 --concurrency 3
-```
-
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `pptx_path` | *(required)* | Path to the input `.pptx` file |
-| `--model` | `gemini-3.5-flash-lite` | Gemini model name |
-| `--timeout` | `30.0` | Per-slide request timeout in seconds |
-| `--concurrency` | `3` | Maximum concurrent Gemini API requests |
-
-### Output Format
-
-Explanations are saved to `<presentation_name>.json` (for example, `tests/demo.json`):
-
-```json
-[
-  {
-    "slide_number": 1,
-    "title": "Introduction",
-    "status": "success",
-    "explanation": "..."
-  }
-]
 ```
 
 ## Running Tests
