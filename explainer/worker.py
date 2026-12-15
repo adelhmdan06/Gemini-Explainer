@@ -31,16 +31,20 @@ def configure_explainer_logging(logs_dir: Path) -> None:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     )
 
-    root_logger = logging.getLogger("explainer")
-    root_logger.setLevel(logging.INFO)
-    root_logger.propagate = False
+    explainer_logger = logging.getLogger("explainer")
+    explainer_logger.setLevel(logging.INFO)
+    explainer_logger.propagate = False
 
-    has_file_handler = any(
-        isinstance(handler, TimedRotatingFileHandler)
-        and Path(handler.baseFilename).resolve() == log_file
-        for handler in root_logger.handlers
-    )
-    if not has_file_handler:
+    has_matching_file_handler = False
+    for handler in list(explainer_logger.handlers):
+        if isinstance(handler, TimedRotatingFileHandler):
+            if Path(handler.baseFilename).resolve() == log_file:
+                has_matching_file_handler = True
+            else:
+                explainer_logger.removeHandler(handler)
+                handler.close()
+
+    if not has_matching_file_handler:
         file_handler = TimedRotatingFileHandler(
             filename=str(log_file),
             when="midnight",
@@ -49,17 +53,17 @@ def configure_explainer_logging(logs_dir: Path) -> None:
             encoding="utf-8",
         )
         file_handler.setFormatter(formatter)
-        root_logger.addHandler(file_handler)
+        explainer_logger.addHandler(file_handler)
 
     has_stream_handler = any(
         isinstance(handler, logging.StreamHandler)
         and not isinstance(handler, logging.FileHandler)
-        for handler in root_logger.handlers
+        for handler in explainer_logger.handlers
     )
     if not has_stream_handler:
         stream_handler = logging.StreamHandler()
         stream_handler.setFormatter(formatter)
-        root_logger.addHandler(stream_handler)
+        explainer_logger.addHandler(stream_handler)
 
 
 def _extract_metadata(upload_path: Path) -> tuple[str, str]:
@@ -113,6 +117,9 @@ class ExplainerWorker:
 
     def get_unprocessed_files(self) -> list[Path]:
         """Return sorted .pptx files in uploads_dir without an existing output JSON."""
+        self.uploads_dir.mkdir(parents=True, exist_ok=True)
+        self.outputs_dir.mkdir(parents=True, exist_ok=True)
+
         pending: list[Path] = []
         for candidate in sorted(self.uploads_dir.iterdir()):
             if not candidate.is_file():
@@ -136,6 +143,7 @@ class ExplainerWorker:
         self, upload_path: Path, payload: list[dict[str, Any]]
     ) -> Path:
         """Write output JSON to a hidden temp file first, then atomically rename."""
+        self.outputs_dir.mkdir(parents=True, exist_ok=True)
         final_output = self.outputs_dir / f"{upload_path.stem}.json"
         temp_output = self.outputs_dir / f".tmp_{upload_path.stem}.json"
         temp_output.write_text(
@@ -145,7 +153,7 @@ class ExplainerWorker:
         os.replace(temp_output, final_output)
         return final_output
 
-    def process_file(self, upload_path: Path) -> Path:
+    def process_file(self, upload_path: Path) -> Path | None:
         """Process a single presentation and save its explanation JSON to outputs_dir."""
         uid, original_filename = _extract_metadata(upload_path)
         start_time = time.perf_counter()
@@ -167,6 +175,14 @@ class ExplainerWorker:
                     save_json=False,
                 )
             )
+        except EnvironmentError as exc:
+            logger.error(
+                "Configuration error; leaving upload pending for retry | uid=%s | filename=%s | error=%s",
+                uid,
+                original_filename,
+                exc,
+            )
+            return None
         except Exception as exc:
             logger.exception(
                 "Error processing presentation | uid=%s | filename=%s | error=%s",
@@ -200,7 +216,9 @@ class ExplainerWorker:
         """Scan uploads_dir once and process all newly discovered presentations."""
         outputs: list[Path] = []
         for upload_path in self.get_unprocessed_files():
-            outputs.append(self.process_file(upload_path))
+            output_path = self.process_file(upload_path)
+            if output_path is not None:
+                outputs.append(output_path)
         return outputs
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
@@ -215,7 +233,12 @@ class ExplainerWorker:
             while True:
                 if stop_event is not None and stop_event.is_set():
                     break
-                self.run_once()
+                try:
+                    self.run_once()
+                except Exception:
+                    logger.exception(
+                        "Unexpected error during polling iteration; will retry next cycle."
+                    )
                 if stop_event is not None:
                     if stop_event.wait(self.poll_interval):
                         break

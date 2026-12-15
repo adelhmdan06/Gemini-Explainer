@@ -245,3 +245,153 @@ def test_separate_daily_rotating_logs_and_shared_default_dirs(
             if isinstance(h, TimedRotatingFileHandler)
         ]
         assert any(h.backupCount == 5 for h in rotating_handlers)
+
+
+def test_missing_api_key_keeps_upload_pending(
+    api_server: str,
+    workspace_dirs: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing GEMINI_API_KEY must not mark an upload as permanently done."""
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    client = ExplainerClient(base_url=api_server)
+    uid = client.upload(DEMO_PPTX)
+
+    worker = ExplainerWorker(
+        uploads_dir=workspace_dirs["uploads"],
+        outputs_dir=workspace_dirs["outputs"],
+        logs_dir=workspace_dirs["logs"],
+        poll_interval=0.1,
+    )
+    processed = worker.run_once()
+
+    assert processed == []
+    assert list(workspace_dirs["outputs"].iterdir()) == []
+    status = client.status(uid)
+    assert status.status == "pending"
+    assert status.is_done() is False
+
+
+def test_worker_survives_deleted_outputs_dir(
+    api_server: str,
+    workspace_dirs: dict[str, Path],
+    fake_explain_fn,
+) -> None:
+    """Deleting outputs/ mid-run must not crash the polling worker."""
+    client = ExplainerClient(base_url=api_server)
+    uid = client.upload(DEMO_PPTX)
+
+    worker = ExplainerWorker(
+        uploads_dir=workspace_dirs["uploads"],
+        outputs_dir=workspace_dirs["outputs"],
+        logs_dir=workspace_dirs["logs"],
+        poll_interval=0.1,
+        explain_fn=fake_explain_fn,
+    )
+
+    workspace_dirs["outputs"].rmdir()
+    outputs = worker.run_once()
+
+    assert len(outputs) == 1
+    assert client.status(uid).is_done() is True
+
+
+def test_create_app_does_not_leak_rotating_handlers(tmp_path: Path) -> None:
+    """Repeated create_app() calls must replace rather than stack file handlers."""
+    for idx in range(4):
+        create_app(
+            uploads_dir=tmp_path / f"u{idx}",
+            outputs_dir=tmp_path / f"o{idx}",
+            logs_dir=tmp_path / f"l{idx}",
+        )
+
+    for logger_name in ("web_api", "werkzeug"):
+        rotating = [
+            h
+            for h in logging.getLogger(logger_name).handlers
+            if isinstance(h, TimedRotatingFileHandler)
+        ]
+        assert len(rotating) == 1
+
+
+def test_subprocess_independent_processes(tmp_path: Path) -> None:
+    """Start web_api and explainer as separate OS processes and use ExplainerClient."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import time
+
+    uploads = tmp_path / "uploads"
+    outputs = tmp_path / "outputs"
+    logs = tmp_path / "logs"
+    uploads.mkdir()
+    outputs.mkdir()
+    logs.mkdir()
+
+    port = _get_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    repo_root = Path(__file__).resolve().parent.parent
+
+    env = os.environ.copy()
+    env["HOST"] = "127.0.0.1"
+    env["PORT"] = str(port)
+    env["GEMINI_EXPLAINER_UPLOADS_DIR"] = str(uploads)
+    env["GEMINI_EXPLAINER_OUTPUTS_DIR"] = str(outputs)
+    env["GEMINI_EXPLAINER_LOGS_DIR"] = str(logs)
+
+    web_proc = subprocess.Popen(
+        [sys.executable, "-m", "web_api"],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    worker_proc = subprocess.Popen(
+        [sys.executable, "-m", "explainer", "--interval", "0.2"],
+        cwd=str(repo_root),
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    try:
+        client = ExplainerClient(base_url=base_url, timeout=15.0)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            try:
+                requests.get(
+                    f"{base_url}/status/00000000000000000000000000000000",
+                    timeout=1.0,
+                )
+                break
+            except requests.RequestException:
+                time.sleep(0.1)
+
+        uid = client.upload(DEMO_PPTX)
+        status = client.status(uid)
+        assert status.filename == "demo.pptx"
+
+        if os.getenv("GEMINI_API_KEY"):
+            done = client.wait_for_completion(uid, poll_interval=0.5, max_wait=45.0)
+            assert done.is_done() is True
+            assert isinstance(done.explanation, list)
+            assert len(done.explanation) >= 1
+        else:
+            # Without an API key, simulate worker completion to verify cross-process handoff
+            upload_file = next(uploads.glob(f"{uid}__*"))
+            out_file = outputs / f"{upload_file.stem}.json"
+            out_file.write_text('[{"slide_number": 1, "status": "success"}]', encoding="utf-8")
+            done = client.wait_for_completion(uid, poll_interval=0.2, max_wait=5.0)
+            assert done.is_done() is True
+
+        assert (logs / "web_api" / "web_api.log").is_file()
+        assert (logs / "explainer" / "explainer.log").is_file()
+    finally:
+        for proc in (web_proc, worker_proc):
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        shutil.rmtree(tmp_path, ignore_errors=True)

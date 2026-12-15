@@ -19,10 +19,11 @@ DEFAULT_LOGS_DIR = PROJECT_ROOT / "logs"
 
 TIMESTAMP_FMT = "%Y%m%dT%H%M%S%fZ"
 UID_PATTERN = re.compile(r"^[0-9a-fA-F]{32}$")
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
 
 def configure_web_logging(logs_dir: Path) -> None:
-    """Attach daily rotating log files (5-day retention) for app and Werkzeug."""
+    """Attach daily rotating log file (5-day retention) and console output."""
     component_log_dir = logs_dir / "web_api"
     component_log_dir.mkdir(parents=True, exist_ok=True)
     log_file = (component_log_dir / "web_api.log").resolve()
@@ -31,32 +32,53 @@ def configure_web_logging(logs_dir: Path) -> None:
         "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
     )
 
-    shared_handler: TimedRotatingFileHandler | None = None
-    for logger_name in ("web_api", "werkzeug"):
-        target_logger = logging.getLogger(logger_name)
+    loggers = [logging.getLogger("web_api"), logging.getLogger("werkzeug")]
+    for target_logger in loggers:
         target_logger.setLevel(logging.INFO)
         target_logger.propagate = False
-        existing = next(
-            (
-                h for h in target_logger.handlers
-                if isinstance(h, TimedRotatingFileHandler)
-                and Path(h.baseFilename).resolve() == log_file
-            ),
-            None,
+
+    # Reuse existing handler if already pointing to log_file; otherwise replace stale ones
+    shared_file_handler: TimedRotatingFileHandler | None = None
+    for target_logger in loggers:
+        for handler in list(target_logger.handlers):
+            if isinstance(handler, TimedRotatingFileHandler):
+                if Path(handler.baseFilename).resolve() == log_file:
+                    shared_file_handler = handler
+                else:
+                    target_logger.removeHandler(handler)
+                    handler.close()
+
+    if shared_file_handler is None:
+        shared_file_handler = TimedRotatingFileHandler(
+            filename=str(log_file),
+            when="midnight",
+            interval=1,
+            backupCount=5,
+            encoding="utf-8",
         )
-        if existing is not None:
-            shared_handler = existing
-            continue
-        if shared_handler is None:
-            shared_handler = TimedRotatingFileHandler(
-                filename=str(log_file),
-                when="midnight",
-                interval=1,
-                backupCount=5,
-                encoding="utf-8",
-            )
-            shared_handler.setFormatter(formatter)
-        target_logger.addHandler(shared_handler)
+        shared_file_handler.setFormatter(formatter)
+
+    shared_stream_handler: logging.StreamHandler | None = None
+    for target_logger in loggers:
+        for handler in target_logger.handlers:
+            if (
+                isinstance(handler, logging.StreamHandler)
+                and not isinstance(handler, logging.FileHandler)
+            ):
+                shared_stream_handler = handler
+                break
+        if shared_stream_handler is not None:
+            break
+
+    if shared_stream_handler is None:
+        shared_stream_handler = logging.StreamHandler()
+        shared_stream_handler.setFormatter(formatter)
+
+    for target_logger in loggers:
+        if shared_file_handler not in target_logger.handlers:
+            target_logger.addHandler(shared_file_handler)
+        if shared_stream_handler not in target_logger.handlers:
+            target_logger.addHandler(shared_stream_handler)
 
 
 def _parse_upload_filename(filename: str) -> tuple[str, str, str] | None:
@@ -74,7 +96,7 @@ def _parse_upload_filename(filename: str) -> tuple[str, str, str] | None:
 
 def _find_upload_by_uid(uploads_dir: Path, uid: str) -> Path | None:
     """Safely find an uploaded file matching a strict 32-hex UID."""
-    if not UID_PATTERN.fullmatch(uid):
+    if not UID_PATTERN.fullmatch(uid) or not uploads_dir.is_dir():
         return None
     for candidate in uploads_dir.glob(f"{uid}__*"):
         if candidate.is_file() and not candidate.name.startswith("."):
@@ -103,11 +125,16 @@ def create_app(
     configure_web_logging(resolved_logs)
 
     app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
     app.config["UPLOADS_DIR"] = resolved_uploads
     app.config["OUTPUTS_DIR"] = resolved_outputs
     app.config["LOGS_DIR"] = resolved_logs
 
     logger = logging.getLogger("web_api")
+
+    @app.errorhandler(413)
+    def file_too_large(_err: Any) -> Any:
+        return jsonify({"error": "Uploaded file exceeds the 50 MB size limit."}), 413
 
     @app.post("/upload")
     def upload() -> Any:
@@ -122,6 +149,8 @@ def create_app(
 
         if Path(original_filename).suffix.lower() != ".pptx":
             return jsonify({"error": "Only .pptx files are supported."}), 400
+
+        resolved_uploads.mkdir(parents=True, exist_ok=True)
 
         uid = uuid.uuid4().hex
         now_utc = datetime.now(timezone.utc)
@@ -177,7 +206,25 @@ def create_app(
         output_path = resolved_outputs / f"{upload_path.stem}.json"
 
         if output_path.is_file():
-            explanation = json.loads(output_path.read_text(encoding="utf-8"))
+            try:
+                explanation = json.loads(output_path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                logger.error(
+                    "Failed reading output JSON | uid=%s | error=%s", uid, exc
+                )
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "filename": original_filename,
+                            "timestamp": iso_timestamp,
+                            "explanation": None,
+                            "error": "Output JSON is unreadable.",
+                        }
+                    ),
+                    500,
+                )
+
             logger.info(
                 "Status lookup | uid=%s | filename=%s | status=done",
                 uid,

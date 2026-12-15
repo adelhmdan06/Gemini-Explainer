@@ -57,7 +57,7 @@ Install in editable mode directly from `client/` if needed (`pip install --edita
 ```python
 from gemini_explainer_client import ExplainerClient
 
-client = ExplainerClient("[http://127.0.0.1:5000](http://127.0.0.1:5000)")
+client = ExplainerClient("http://127.0.0.1:5000")
 uid = client.upload("tests/demo.pptx")
 status = client.wait_for_completion(uid)
 
