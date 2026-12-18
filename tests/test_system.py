@@ -31,6 +31,7 @@ def test_extract_slides_skips_blank_slides():
     assert slides[1].title == "Big-O Notation"
 
 
+@pytest.mark.skipif(not os.getenv("GEMINI_API_KEY"), reason="GEMINI_API_KEY is not set")
 def test_explainer_system_end_to_end():
     """System test: runs main.py with tests/demo.pptx and verifies tests/demo.json."""
     if not os.getenv("GEMINI_API_KEY"):

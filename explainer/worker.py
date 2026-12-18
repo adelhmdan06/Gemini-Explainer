@@ -12,10 +12,13 @@ import time
 from typing import Any, Callable
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from db import (
     DEFAULT_DB_PATH,
+    DEFAULT_LOGS_DIR,
+    DEFAULT_OUTPUTS_DIR,
+    DEFAULT_UPLOADS_DIR,
     Upload,
     UploadStatus,
     create_db_engine,
@@ -24,11 +27,6 @@ from db import (
     utc_now,
 )
 from .service import MissingApiKeyError, explain_presentation
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
-DEFAULT_OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-DEFAULT_LOGS_DIR = PROJECT_ROOT / "logs"
 
 logger = logging.getLogger("explainer.worker")
 
@@ -141,11 +139,32 @@ class ExplainerWorker:
                 ).all()
             )
 
+    def reset_stale_processing_uploads(self) -> int:
+        """Reset uploads left in 'processing' (e.g. after a crash) back to 'pending'."""
+        with self.SessionLocal() as session:
+            result = session.execute(
+                update(Upload)
+                .where(Upload.status == UploadStatus.PROCESSING)
+                .values(
+                    status=UploadStatus.PENDING,
+                    finish_time=None,
+                    error_message=None,
+                )
+            )
+            session.commit()
+            count = result.rowcount or 0
+        if count:
+            logger.warning(
+                "Startup sweep reset %d stale 'processing' upload(s) back to 'pending'.",
+                count,
+            )
+        return count
+
     def _resolve_upload_file(self, upload_record: Upload) -> Path:
-        return self.uploads_dir / upload_record.upload_path.name
+        return upload_record.get_upload_path(self.uploads_dir)
 
     def _resolve_output_file(self, upload_record: Upload) -> Path:
-        return self.outputs_dir / upload_record.output_path.name
+        return upload_record.get_output_path(self.outputs_dir)
 
     def _write_output_atomically(
         self, upload_record: Upload, payload: list[dict[str, Any]]
@@ -153,7 +172,7 @@ class ExplainerWorker:
         """Write output JSON to a hidden temp file first, then atomically rename."""
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
         final_output = self._resolve_output_file(upload_record)
-        temp_output = self.outputs_dir / f".tmp_{upload_record.uid}.json"
+        temp_output = final_output.with_name(f".tmp_{final_output.name}")
         temp_output.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -166,17 +185,31 @@ class ExplainerWorker:
         start_time = time.perf_counter()
 
         with self.SessionLocal() as session:
+            claim_result = session.execute(
+                update(Upload)
+                .where(
+                    Upload.uid == upload_uid,
+                    Upload.status == UploadStatus.PENDING,
+                )
+                .values(
+                    status=UploadStatus.PROCESSING,
+                    finish_time=None,
+                    error_message=None,
+                )
+            )
+            if claim_result.rowcount != 1:
+                session.rollback()
+                return None
+
             upload_record = session.scalar(
                 select(Upload).where(Upload.uid == upload_uid)
             )
-            if upload_record is None or upload_record.status != UploadStatus.PENDING:
+            if upload_record is None:
+                session.rollback()
                 return None
-
-            upload_record.status = UploadStatus.PROCESSING
-            upload_record.error_message = None
-            session.commit()
             original_filename = upload_record.filename
             input_path = self._resolve_upload_file(upload_record)
+            session.commit()
 
         logger.info(
             "Starting processing | uid=%s | filename=%s",
@@ -208,6 +241,7 @@ class ExplainerWorker:
                 )
                 if upload_record is not None:
                     upload_record.status = UploadStatus.PENDING
+                    upload_record.finish_time = None
                     upload_record.error_message = str(exc)
                     session.commit()
             return None
@@ -293,6 +327,7 @@ class ExplainerWorker:
             self.outputs_dir,
             self.poll_interval,
         )
+        self.reset_stale_processing_uploads()
         try:
             while True:
                 if stop_event is not None and stop_event.is_set():

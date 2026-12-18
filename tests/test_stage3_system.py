@@ -1,5 +1,6 @@
 """Stage 3 test suite: SQLAlchemy ORM, Web API, DB-driven Explainer, Client, and Bonuses."""
 
+from datetime import timedelta
 import os
 from pathlib import Path
 import shutil
@@ -115,6 +116,26 @@ def test_orm_constraints_properties_and_cascade_delete(
                 s.commit()
             s.rollback()
 
+        # 2b. Check constraints on finish_time vs status and upload_time
+        now = utc_now()
+        invalid_rows = [
+            Upload(filename="done_no_ts.pptx", status=UploadStatus.DONE, finish_time=None),
+            Upload(filename="fail_no_ts.pptx", status=UploadStatus.FAILED, finish_time=None),
+            Upload(filename="pend_with_ts.pptx", status=UploadStatus.PENDING, finish_time=now),
+            Upload(
+                filename="backwards.pptx",
+                status=UploadStatus.DONE,
+                upload_time=now,
+                finish_time=now - timedelta(seconds=5),
+            ),
+        ]
+        for bad_row in invalid_rows:
+            with Session() as s:
+                s.add(bad_row)
+                with pytest.raises(IntegrityError):
+                    s.commit()
+                s.rollback()
+
         # 3. Properties + unique UID constraint
         with Session() as s:
             alice = s.scalar(select(User).where(User.email == "alice@example.com"))
@@ -126,6 +147,8 @@ def test_orm_constraints_properties_and_cascade_delete(
 
             assert user_upload.upload_path == workspace_dirs["uploads"].resolve() / f"{user_upload.uid}.pptx"
             assert user_upload.output_path == workspace_dirs["outputs"].resolve() / f"{user_upload.uid}.json"
+            assert user_upload.get_upload_path(workspace_dirs["uploads"]) == user_upload.upload_path
+            assert user_upload.get_output_path(workspace_dirs["outputs"]) == user_upload.output_path
             assert user_upload.is_done is False
             assert user_upload.is_failed is False
             assert user_upload.is_terminal is False
@@ -214,7 +237,7 @@ def test_upload_rejects_invalid_and_disposable_emails(
 ) -> None:
     client = ExplainerClient(base_url=api_server)
 
-    for bad_email in ("not-an-email", "temp@mailinator.com", "user@yopmail.com"):
+    for bad_email in ("", "   ", "not-an-email", "temp@mailinator.com", "user@yopmail.com"):
         with pytest.raises(requests.HTTPError) as exc_info:
             client.upload(DEMO_PPTX, email=bad_email)
         assert exc_info.value.response.status_code == 400
@@ -518,3 +541,44 @@ def test_subprocess_independent_processes(tmp_path: Path) -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
         shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def test_atomic_claim_and_startup_sweep(
+    api_server: str,
+    workspace_dirs: dict[str, Path],
+) -> None:
+    async def fake_explain(**_kwargs):
+        return [{"slide_number": 1, "status": "success"}], None
+
+    client = ExplainerClient(base_url=api_server)
+    uid = uuid.UUID(client.upload(DEMO_PPTX, email="sweep@example.com"))
+
+    eng = create_db_engine(workspace_dirs["db"])
+    Session = create_session_factory(eng)
+    worker = _make_worker(workspace_dirs, explain_fn=fake_explain)
+    try:
+        with Session() as s:
+            row = s.scalar(select(Upload).where(Upload.uid == uid))
+            assert row is not None
+            row.status = UploadStatus.PROCESSING
+            row.finish_time = None
+            s.commit()
+
+        # Already-claimed row must not be double-processed
+        assert worker.process_upload(uid) is None
+
+        # Startup sweep resets stuck 'processing' row back to 'pending'
+        assert worker.reset_stale_processing_uploads() == 1
+        assert worker.reset_stale_processing_uploads() == 0
+
+        status_after_sweep = client.status(str(uid))
+        assert status_after_sweep.is_pending() is True
+        assert status_after_sweep.finish_time is None
+
+        outputs = worker.run_once()
+        assert len(outputs) == 1
+        assert outputs[0].name == f"{uid}.json"
+        assert client.status(str(uid)).is_done() is True
+    finally:
+        worker.close()
+        eng.dispose()

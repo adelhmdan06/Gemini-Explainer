@@ -14,6 +14,9 @@ from sqlalchemy.orm import selectinload
 
 from db import (
     DEFAULT_DB_PATH,
+    DEFAULT_LOGS_DIR,
+    DEFAULT_OUTPUTS_DIR,
+    DEFAULT_UPLOADS_DIR,
     Upload,
     UploadStatus,
     User,
@@ -24,11 +27,6 @@ from db import (
     utc_now,
 )
 from .validation import validate_and_normalize_email
-
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
-DEFAULT_OUTPUTS_DIR = PROJECT_ROOT / "outputs"
-DEFAULT_LOGS_DIR = PROJECT_ROOT / "logs"
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 
@@ -161,7 +159,7 @@ def create_app(
         explanation: Any = None
 
         if upload_record.status == UploadStatus.DONE:
-            output_path = resolved_outputs / f"{upload_record.uid}.json"
+            output_path = upload_record.get_output_path(resolved_outputs)
             if not output_path.is_file():
                 logger.error(
                     "Missing output JSON for done upload | uid=%s", upload_record.uid
@@ -233,7 +231,7 @@ def create_app(
 
         raw_email = request.form.get("email")
         normalized_email: str | None = None
-        if raw_email is not None and raw_email.strip() != "":
+        if raw_email is not None:
             try:
                 normalized_email = validate_and_normalize_email(
                     raw_email,
@@ -246,8 +244,14 @@ def create_app(
 
         uid = uuid.uuid4()
         now_utc = utc_now()
-        final_path = resolved_uploads / f"{uid}.pptx"
-        temp_path = resolved_uploads / f".tmp_{uid}.pptx"
+        upload_record = Upload(
+            uid=uid,
+            filename=original_filename,
+            upload_time=now_utc,
+            status=UploadStatus.PENDING,
+        )
+        final_path = upload_record.get_upload_path(resolved_uploads)
+        temp_path = final_path.with_name(f".tmp_{final_path.name}")
 
         uploaded_file.save(temp_path)
         os.replace(temp_path, final_path)
@@ -263,13 +267,7 @@ def create_app(
                         user_record = User(email=normalized_email)
                         session.add(user_record)
 
-                upload_record = Upload(
-                    uid=uid,
-                    filename=original_filename,
-                    upload_time=now_utc,
-                    status=UploadStatus.PENDING,
-                    user=user_record,
-                )
+                upload_record.user = user_record
                 session.add(upload_record)
                 session.commit()
         except Exception:

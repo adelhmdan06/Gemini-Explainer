@@ -12,6 +12,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
 DEFAULT_OUTPUTS_DIR = PROJECT_ROOT / "outputs"
+DEFAULT_LOGS_DIR = PROJECT_ROOT / "logs"
 
 
 class UploadStatus:
@@ -71,6 +72,15 @@ class Upload(Base):
             "status IN ('pending', 'processing', 'done', 'failed')",
             name="ck_uploads_valid_status",
         ),
+        CheckConstraint(
+            "(status IN ('done', 'failed') AND finish_time IS NOT NULL) "
+            "OR (status IN ('pending', 'processing') AND finish_time IS NULL)",
+            name="ck_uploads_finish_time_matches_status",
+        ),
+        CheckConstraint(
+            "finish_time IS NULL OR finish_time >= upload_time",
+            name="ck_uploads_finish_time_after_upload",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -112,21 +122,33 @@ class Upload(Base):
 
     user: Mapped[User | None] = relationship(back_populates="uploads")
 
+    def get_upload_path(self, uploads_dir: str | Path | None = None) -> Path:
+        """Compute the filesystem path of the uploaded .pptx file."""
+        base_dir = Path(
+            uploads_dir
+            or os.getenv("GEMINI_EXPLAINER_UPLOADS_DIR")
+            or DEFAULT_UPLOADS_DIR
+        ).resolve()
+        return base_dir / f"{self.uid}.pptx"
+
+    def get_output_path(self, outputs_dir: str | Path | None = None) -> Path:
+        """Compute the filesystem path of the generated explanation JSON."""
+        base_dir = Path(
+            outputs_dir
+            or os.getenv("GEMINI_EXPLAINER_OUTPUTS_DIR")
+            or DEFAULT_OUTPUTS_DIR
+        ).resolve()
+        return base_dir / f"{self.uid}.json"
+
     @property
     def upload_path(self) -> Path:
-        """Compute the filesystem path of the uploaded .pptx file."""
-        uploads_dir = Path(
-            os.getenv("GEMINI_EXPLAINER_UPLOADS_DIR") or DEFAULT_UPLOADS_DIR
-        ).resolve()
-        return uploads_dir / f"{self.uid}.pptx"
+        """Compute the default filesystem path of the uploaded .pptx file."""
+        return self.get_upload_path()
 
     @property
     def output_path(self) -> Path:
-        """Compute the filesystem path of the generated explanation JSON."""
-        outputs_dir = Path(
-            os.getenv("GEMINI_EXPLAINER_OUTPUTS_DIR") or DEFAULT_OUTPUTS_DIR
-        ).resolve()
-        return outputs_dir / f"{self.uid}.json"
+        """Compute the default filesystem path of the generated explanation JSON."""
+        return self.get_output_path()
 
     @property
     def is_done(self) -> bool:
