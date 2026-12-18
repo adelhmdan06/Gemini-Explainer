@@ -1,4 +1,3 @@
-
 """Service layer connecting PowerPoint parsing and Gemini explanations."""
 
 import json
@@ -10,8 +9,11 @@ from typing import Any
 from .client import explain_all_slides
 from .parser import extract_slides
 
-
 logger = logging.getLogger(__name__)
+
+
+class MissingApiKeyError(RuntimeError):
+    """Raised when GEMINI_API_KEY is missing and slides require explanation."""
 
 
 async def explain_presentation(
@@ -24,18 +26,13 @@ async def explain_presentation(
     save_json: bool = True,
 ) -> tuple[list[dict[str, Any]], Path | None]:
     """Parse a presentation, explain slides concurrently, and optionally save JSON."""
-
     pptx_path = Path(pptx_path)
 
     if not pptx_path.is_file():
-        raise FileNotFoundError(
-            f"Presentation file not found: {pptx_path}"
-        )
+        raise FileNotFoundError(f"Presentation file not found: {pptx_path}")
 
     if pptx_path.suffix.lower() != ".pptx":
-        raise ValueError(
-            f"Expected a .pptx file, got: {pptx_path.name}"
-        )
+        raise ValueError(f"Expected a .pptx file, got: {pptx_path.name}")
 
     if timeout <= 0:
         raise ValueError("Timeout must be greater than 0.")
@@ -47,9 +44,7 @@ async def explain_presentation(
         raise ValueError("Maximum retries cannot be negative.")
 
     logger.info("Parsing presentation: %s", pptx_path)
-
     slides = extract_slides(pptx_path)
-
     logger.info("Found %d non-empty slide(s).", len(slides))
 
     explanations: list[dict[str, Any]] = []
@@ -58,7 +53,7 @@ async def explain_presentation(
         resolved_key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
 
         if not resolved_key:
-            raise EnvironmentError(
+            raise MissingApiKeyError(
                 "GEMINI_API_KEY environment variable is not set. "
                 "Set it before running the explainer."
             )
@@ -76,16 +71,10 @@ async def explain_presentation(
 
     if save_json:
         output_path = pptx_path.with_suffix(".json")
-
         output_path.write_text(
-            json.dumps(
-                explanations,
-                indent=2,
-                ensure_ascii=False
-            ),
+            json.dumps(explanations, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-
         logger.info("Saved explanations to: %s", output_path)
 
     return explanations, output_path

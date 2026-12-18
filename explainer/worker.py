@@ -1,4 +1,4 @@
-"""Continuous background worker that processes newly uploaded .pptx presentations."""
+"""Continuous database-driven worker that processes pending .pptx uploads."""
 
 import argparse
 import asyncio
@@ -10,8 +10,20 @@ from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
+import uuid
 
-from .service import explain_presentation
+from sqlalchemy import select
+
+from db import (
+    DEFAULT_DB_PATH,
+    Upload,
+    UploadStatus,
+    create_db_engine,
+    create_session_factory,
+    init_db,
+    utc_now,
+)
+from .service import MissingApiKeyError, explain_presentation
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_UPLOADS_DIR = PROJECT_ROOT / "uploads"
@@ -66,22 +78,15 @@ def configure_explainer_logging(logs_dir: Path) -> None:
         explainer_logger.addHandler(stream_handler)
 
 
-def _extract_metadata(upload_path: Path) -> tuple[str, str]:
-    """Extract (uid, original_filename) from '<uid>__<timestamp>__<original_filename>'."""
-    parts = upload_path.name.split("__", 2)
-    if len(parts) == 3:
-        return parts[0], parts[2]
-    return upload_path.stem, upload_path.name
-
-
 class ExplainerWorker:
-    """Polls the uploads directory and explains unprocessed presentations."""
+    """Polls the SQLite database for pending uploads and explains them."""
 
     def __init__(
         self,
         uploads_dir: str | Path | None = None,
         outputs_dir: str | Path | None = None,
         logs_dir: str | Path | None = None,
+        db_path: str | Path | None = None,
         poll_interval: float = 10.0,
         model_name: str = "gemini-3.5-flash-lite",
         timeout: float = 30.0,
@@ -102,6 +107,9 @@ class ExplainerWorker:
         self.logs_dir = Path(
             logs_dir or os.getenv("GEMINI_EXPLAINER_LOGS_DIR") or DEFAULT_LOGS_DIR
         ).resolve()
+        self.db_path = Path(
+            db_path or os.getenv("GEMINI_EXPLAINER_DB_PATH") or DEFAULT_DB_PATH
+        ).resolve()
 
         self.poll_interval = poll_interval
         self.model_name = model_name
@@ -109,43 +117,43 @@ class ExplainerWorker:
         self.max_concurrency = max_concurrency
         self.max_retries = max_retries
         self._explain_fn = explain_fn or explain_presentation
-        self._processed_names: set[str] = set()
 
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
         configure_explainer_logging(self.logs_dir)
 
-    def get_unprocessed_files(self) -> list[Path]:
-        """Return sorted .pptx files in uploads_dir without an existing output JSON."""
-        self.uploads_dir.mkdir(parents=True, exist_ok=True)
-        self.outputs_dir.mkdir(parents=True, exist_ok=True)
+        self.engine = create_db_engine(self.db_path)
+        init_db(self.engine)
+        self.SessionLocal = create_session_factory(self.engine)
 
-        pending: list[Path] = []
-        for candidate in sorted(self.uploads_dir.iterdir()):
-            if not candidate.is_file():
-                continue
-            if candidate.name.startswith((".", "~")):
-                continue
-            if candidate.suffix.lower() != ".pptx":
-                continue
-            if candidate.name in self._processed_names:
-                continue
+    def close(self) -> None:
+        """Dispose database connections cleanly."""
+        self.engine.dispose()
 
-            expected_output = self.outputs_dir / f"{candidate.stem}.json"
-            if expected_output.exists():
-                self._processed_names.add(candidate.name)
-                continue
+    def get_pending_uploads(self) -> list[Upload]:
+        """Return all pending uploads ordered oldest-first."""
+        with self.SessionLocal() as session:
+            return list(
+                session.scalars(
+                    select(Upload)
+                    .where(Upload.status == UploadStatus.PENDING)
+                    .order_by(Upload.upload_time.asc(), Upload.id.asc())
+                ).all()
+            )
 
-            pending.append(candidate)
-        return pending
+    def _resolve_upload_file(self, upload_record: Upload) -> Path:
+        return self.uploads_dir / upload_record.upload_path.name
+
+    def _resolve_output_file(self, upload_record: Upload) -> Path:
+        return self.outputs_dir / upload_record.output_path.name
 
     def _write_output_atomically(
-        self, upload_path: Path, payload: list[dict[str, Any]]
+        self, upload_record: Upload, payload: list[dict[str, Any]]
     ) -> Path:
         """Write output JSON to a hidden temp file first, then atomically rename."""
         self.outputs_dir.mkdir(parents=True, exist_ok=True)
-        final_output = self.outputs_dir / f"{upload_path.stem}.json"
-        temp_output = self.outputs_dir / f".tmp_{upload_path.stem}.json"
+        final_output = self._resolve_output_file(upload_record)
+        temp_output = self.outputs_dir / f".tmp_{upload_record.uid}.json"
         temp_output.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
@@ -153,21 +161,33 @@ class ExplainerWorker:
         os.replace(temp_output, final_output)
         return final_output
 
-    def process_file(self, upload_path: Path) -> Path | None:
-        """Process a single presentation and save its explanation JSON to outputs_dir."""
-        uid, original_filename = _extract_metadata(upload_path)
+    def process_upload(self, upload_uid: uuid.UUID) -> Path | None:
+        """Process a single pending upload by UID and update its DB status."""
         start_time = time.perf_counter()
+
+        with self.SessionLocal() as session:
+            upload_record = session.scalar(
+                select(Upload).where(Upload.uid == upload_uid)
+            )
+            if upload_record is None or upload_record.status != UploadStatus.PENDING:
+                return None
+
+            upload_record.status = UploadStatus.PROCESSING
+            upload_record.error_message = None
+            session.commit()
+            original_filename = upload_record.filename
+            input_path = self._resolve_upload_file(upload_record)
 
         logger.info(
             "Starting processing | uid=%s | filename=%s",
-            uid,
+            upload_uid,
             original_filename,
         )
 
         try:
             results, _ = asyncio.run(
                 self._explain_fn(
-                    pptx_path=upload_path,
+                    pptx_path=input_path,
                     model_name=self.model_name,
                     timeout=self.timeout,
                     max_concurrency=self.max_concurrency,
@@ -175,37 +195,74 @@ class ExplainerWorker:
                     save_json=False,
                 )
             )
-        except EnvironmentError as exc:
+        except MissingApiKeyError as exc:
             logger.error(
-                "Configuration error; leaving upload pending for retry | uid=%s | filename=%s | error=%s",
-                uid,
+                "Missing GEMINI_API_KEY; returning upload to pending | uid=%s | filename=%s | error=%s",
+                upload_uid,
                 original_filename,
                 exc,
             )
+            with self.SessionLocal() as session:
+                upload_record = session.scalar(
+                    select(Upload).where(Upload.uid == upload_uid)
+                )
+                if upload_record is not None:
+                    upload_record.status = UploadStatus.PENDING
+                    upload_record.error_message = str(exc)
+                    session.commit()
             return None
         except Exception as exc:
             logger.exception(
                 "Error processing presentation | uid=%s | filename=%s | error=%s",
-                uid,
+                upload_uid,
                 original_filename,
                 exc,
             )
-            results = [
-                {
-                    "slide_number": 0,
-                    "title": original_filename,
-                    "status": "error",
-                    "error": str(exc),
-                }
-            ]
+            with self.SessionLocal() as session:
+                upload_record = session.scalar(
+                    select(Upload).where(Upload.uid == upload_uid)
+                )
+                if upload_record is not None:
+                    upload_record.status = UploadStatus.FAILED
+                    upload_record.finish_time = utc_now()
+                    upload_record.error_message = str(exc)
+                    session.commit()
+            return None
 
-        output_path = self._write_output_atomically(upload_path, results)
-        self._processed_names.add(upload_path.name)
+        try:
+            with self.SessionLocal() as session:
+                upload_record = session.scalar(
+                    select(Upload).where(Upload.uid == upload_uid)
+                )
+                if upload_record is None:
+                    return None
+                output_path = self._write_output_atomically(upload_record, results)
+                upload_record.status = UploadStatus.DONE
+                upload_record.finish_time = utc_now()
+                upload_record.error_message = None
+                session.commit()
+        except Exception as exc:
+            logger.exception(
+                "Failed saving output JSON | uid=%s | filename=%s | error=%s",
+                upload_uid,
+                original_filename,
+                exc,
+            )
+            with self.SessionLocal() as session:
+                upload_record = session.scalar(
+                    select(Upload).where(Upload.uid == upload_uid)
+                )
+                if upload_record is not None:
+                    upload_record.status = UploadStatus.FAILED
+                    upload_record.finish_time = utc_now()
+                    upload_record.error_message = f"Failed saving output: {exc}"
+                    session.commit()
+            return None
 
         elapsed = time.perf_counter() - start_time
         logger.info(
             "Finished processing | uid=%s | filename=%s | slides=%d | duration=%.2fs",
-            uid,
+            upload_uid,
             original_filename,
             len(results),
             elapsed,
@@ -213,18 +270,25 @@ class ExplainerWorker:
         return output_path
 
     def run_once(self) -> list[Path]:
-        """Scan uploads_dir once and process all newly discovered presentations."""
+        """Query pending uploads once and process each independently."""
         outputs: list[Path] = []
-        for upload_path in self.get_unprocessed_files():
-            output_path = self.process_file(upload_path)
-            if output_path is not None:
-                outputs.append(output_path)
+        for upload_record in self.get_pending_uploads():
+            try:
+                output_path = self.process_upload(upload_record.uid)
+                if output_path is not None:
+                    outputs.append(output_path)
+            except Exception:
+                logger.exception(
+                    "Unexpected failure processing upload | uid=%s",
+                    upload_record.uid,
+                )
         return outputs
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
-        """Continuously poll uploads_dir until interrupted or stop_event is set."""
+        """Continuously poll the database until interrupted or stop_event is set."""
         logger.info(
-            "Explainer worker started | uploads=%s | outputs=%s | interval=%.1fs",
+            "Explainer worker started | db=%s | uploads=%s | outputs=%s | interval=%.1fs",
+            self.db_path,
             self.uploads_dir,
             self.outputs_dir,
             self.poll_interval,
@@ -283,7 +347,10 @@ def main(argv: list[str] | None = None) -> int:
         timeout=args.timeout,
         max_concurrency=args.concurrency,
     )
-    worker.run_forever()
+    try:
+        worker.run_forever()
+    finally:
+        worker.close()
     return 0
 
 

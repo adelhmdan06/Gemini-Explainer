@@ -27,3 +27,9 @@ uploads/
 outputs/
 logs/
 *.egg-info/
+
+# Stage 3 SQLite database files
+db/*.db
+db/*.db-wal
+db/*.db-shm
+db/*.sqlite*

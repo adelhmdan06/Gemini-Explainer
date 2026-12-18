@@ -1,81 +1,68 @@
-# Gemini-Explainer (Stage 2)
+# Gemini-Explainer (Stage 3 — SQLite + SQLAlchemy)
 
-A distributed Python system that accepts PowerPoint (`.pptx`) presentations over an HTTP Web API, explains slides asynchronously with Google's Gemini API (`google-genai`), and provides a standalone installable Python client package.
+Multi-process system that accepts `.pptx` uploads over HTTP, tracks users and upload lifecycle metadata in a shared **SQLite** database via **SQLAlchemy 2.0**, processes presentations asynchronously with Gemini, and exposes an installable Python client package.
 
-## Architecture
+## Project Structure
 
-The system is split into three independent components with zero cross-component imports:
+- `db/` — Shared SQLAlchemy ORM models (`User`, `Upload`), engine/session helpers, and `init_db` CLI (`db/explainer.db`).
+- `web_api/` — Flask HTTP server (`POST /upload`, `GET /status/<uid>`, `GET /status?email=...&filename=...`, `GET /history/<email>`) with email validation and rotating logs.
+- `explainer/` — Continuous DB-driven background worker that processes pending uploads and records statuses, timestamps, and error messages.
+- `client/` — Installable `gemini-explainer-client` Python package (`pyproject.toml`).
+- `tests/` — `pytest` suite covering ORM constraints, cascades, properties, API endpoints, worker lifecycle, email validation, history, and multi-process end-to-end execution.
+- `uploads/` / `outputs/` — Shared filesystem storage keyed strictly by `<uid>.pptx` and `<uid>.json`.
+- `logs/` — Daily rotating logs with 5-day retention (`logs/web_api/web_api.log`, `logs/explainer/explainer.log`).
 
-- **`web_api/`** — Flask HTTP server (`POST /upload`, `GET /status/<uid>`) that stores uploaded files and serves processing status.
-- **`explainer/`** — Continuous background worker that polls `uploads/`, explains new presentations using the Stage 1 async Gemini pipeline, and writes JSON outputs to `outputs/`.
-- **`client/`** — Standalone installable Python package (`gemini-explainer-client`) providing `ExplainerClient` and the `Status` dataclass.
+## Quick Start
 
-Both `web_api` and `explainer` resolve `uploads/`, `outputs/`, and `logs/` relative to the repository root, so they share the exact same directories regardless of your working directory.
-
-### Shared File Contract
-
-- **Uploaded files (`uploads/`):** `{uid}__{YYYYMMDDTHHMMSSffffffZ}__{original_filename}`
-- **Output files (`outputs/`):** `{uid}__{YYYYMMDDTHHMMSSffffffZ}__{original_stem}.json`
-- **Daily rotating logs (`logs/`):** `logs/web_api/web_api.log` and `logs/explainer/explainer.log` (rotated daily at midnight, 5-day retention).
-
-## Setup
-
-1. **Install dependencies (including the editable client package):**
+1. Install dependencies (includes editable install of `client/`):
    ```bash
    pip install -r requirements.txt
    ```
-
-2. **Configure your Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey):
+2. Set your API key:
    ```bash
-   export GEMINI_API_KEY="your-api-key"
+   export GEMINI_API_KEY="your-key-here"
    ```
+3. Initialize the SQLite database (`db/explainer.db`):
+   ```bash
+   python -m db.init_db
+   ```
+   *(Pass `--reset` to drop and recreate all tables.)*
+4. Start the Web API and Explainer in two separate terminals:
+   ```bash
+   python -m web_api
+   ```
+   ```bash
+   python -m explainer --interval 10
+   ```
+   *(Run a single Explainer instance against the same SQLite database.)*
 
-## Running the System (Stage 2)
-
-Start the **Web API** and **Explainer Worker** in two separate terminals:
-
-- **Terminal 1 — Web API:**
-  ```bash
-  python -m web_api
-  ```
-- **Terminal 2 — Explainer Worker:**
-  ```bash
-  python -m explainer --interval 10 --model gemini-3.5-flash-lite --timeout 30 --concurrency 3
-  ```
-
-### HTTP Endpoints
-
-| Method & Path | Description | Responses |
-| :--- | :--- | :--- |
-| `POST /upload` | Upload a `.pptx` file (`multipart/form-data`, key `file`) | `200` `{"uid": "..."}` / `400` invalid file |
-| `GET /status/<uid>` | Check upload status (`pending`, `done`, `not found`) | `200` status JSON / `404` when `not found` |
-
-### Using the Python Client
-
-Install in editable mode directly from `client/` if needed (`pip install --editable ./client`), then import from any directory:
+## Client Usage
 
 ```python
 from gemini_explainer_client import ExplainerClient
 
 client = ExplainerClient("http://127.0.0.1:5000")
-uid = client.upload("tests/demo.pptx")
-status = client.wait_for_completion(uid)
 
-if status.is_done():
-    print(status.filename, status.timestamp)
-    print(status.explanation)
+# Upload with optional email (omit email for anonymous upload)
+uid = client.upload("tests/demo.pptx", email="alice@gmail.com")
+
+# Check status by UID or by (email, filename) for the latest upload
+status = client.status(uid)
+latest = client.status(email="alice@gmail.com", filename="demo.pptx")
+
+# View upload history summary for a user
+history = client.history("alice@gmail.com")
 ```
 
-## Stage 1 CLI Usage
+## API Endpoints
 
-The original standalone CLI remains fully functional:
+- `POST /upload` — multipart form with `file` (`.pptx`) and optional `email`. Rejects invalid/disposable emails with `400`. Returns `{"uid": "..."}`.
+- `GET /status/<uid>` — returns JSON with `uid`, `status` (`pending`, `processing`, `done`, `failed`, or `not found`), `filename`, `upload_time`, `finish_time`, `email`, `error_message`, and parsed `explanation`. Returns `404` when not found.
+- `GET /status?email=<email>&filename=<filename>` — returns the **latest** matching upload for that user and filename.
+- `GET /history/<email>` — returns a JSON list of upload summary objects ordered newest-first (`404` if user unknown, `400` if invalid email).
+
+## Testing
 
 ```bash
-python main.py tests/demo.pptx --model gemini-3.5-flash-lite --timeout 30 --concurrency 3
-```
-
-## Running Tests
-
-```bash
-pytest -v
+python -m pytest -v
 ```

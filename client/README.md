@@ -1,17 +1,26 @@
 # gemini-explainer-client
 
-Python client for uploading presentations to the Gemini-Explainer Web API and polling for explanations.
+Python client package for the **Gemini-Explainer** Web API (Stage 3).
 
-## Editable Install
+## Installation (editable)
 
-    pip install --editable .
+```bash
+cd client
+pip install --editable .
+```
 
-## Example
+## Usage
 
-    from gemini_explainer_client import ExplainerClient
+```python
+from gemini_explainer_client import ExplainerClient
 
-    client = ExplainerClient("http://127.0.0.1:5000")
-    uid = client.upload("presentation.pptx")
-    status = client.status(uid)
-    if status.is_done():
-        print(status.explanation)
+client = ExplainerClient("http://127.0.0.1:5000")
+
+uid = client.upload("path/to/slides.pptx", email="alice@gmail.com")
+status = client.status(uid)
+if status.is_done():
+    print(status.explanation)
+
+latest = client.status(email="alice@gmail.com", filename="slides.pptx")
+history = client.history("alice@gmail.com")
+```
